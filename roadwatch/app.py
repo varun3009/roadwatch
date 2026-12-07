@@ -13,12 +13,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import cv2
+import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from .config import ConfigStore, number, effective_calibration
+from .classifications import HazardType, WeatherCondition, hazard_category
 from .datasets import DatasetCatalog, parse_reference_file, validate_reference_mapping
 from .catalog import UnifiedCatalog
 from .comma_download import download_status, start_download, pause_download
@@ -29,7 +30,8 @@ from .storage import Store
 from .replay import ReplayService, make_replay_router
 from .submissions import SubmissionService, make_submission_router
 from .replay_detection import ReplayDetectionService, make_replay_detection_router
-from .reports import HazardReport, incident_report_html
+from .reports import HazardReport, incident_report_html, incident_report_pdf
+from .weather import enrich_hazards, load_hazard_weather
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "roadwatch_data"
@@ -52,7 +54,6 @@ async def lifespan(app):
 
 
 app = FastAPI(title="RoadWatch", version="1.0.0", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 app.include_router(make_replay_router(replay_service))
 app.include_router(make_replay_detection_router(replay_detection_service))
 app.include_router(make_submission_router(submission_service))
@@ -69,11 +70,6 @@ async def local_origin(request: Request, call_next):
 
 def bad_request(exc):
     return HTTPException(status_code=409 if isinstance(exc, RuntimeError) else 422, detail=str(exc))
-
-
-@app.get("/")
-def index():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
 
 
 @app.get("/api/bootstrap")
@@ -271,7 +267,19 @@ async def checkerboard(images: list[UploadFile] = File(...), columns: int = Form
 
 @app.get("/api/hazards")
 def saved_hazards(session_id: str | None = None):
-    return {"hazards": store.hazards(session_id)}
+    hazards = enrich_hazards(ROOT, store, store.hazards(session_id))
+    return {"hazards": [{**row, "hazard_category": hazard_category(row)} for row in hazards],
+            "hazard_types": list(HazardType), "weather_conditions": list(WeatherCondition)}
+
+
+@app.post("/api/hazard-weather")
+def hazard_weather(hazard_id: str):
+    hazard = hazard_report(hazard_id)
+    try:
+        result = load_hazard_weather(ROOT, store, hazard)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(503, "Weather lookup is temporarily unavailable") from exc
+    return {"weather": result["weather"], "weather_status": result["weather_status"]}
 
 
 @app.get("/api/hazard-report")
@@ -279,7 +287,7 @@ def hazard_report(hazard_id: str):
     hazard = store.hazard(hazard_id)
     if hazard is None:
         raise HTTPException(404, "Hazard not found")
-    return hazard
+    return {**hazard, "hazard_category": hazard_category(hazard)}
 
 
 @app.put("/api/hazard-report")
@@ -292,8 +300,18 @@ def save_hazard_report(hazard_id: str, report: HazardReport):
 
 @app.get("/api/incident-report", response_class=HTMLResponse)
 def incident_report(hazard_id: str):
-    hazard = hazard_report(hazard_id)
+    hazard = enrich_hazards(ROOT, store, [hazard_report(hazard_id)])[0]
     return HTMLResponse(incident_report_html(hazard, store.evidence(hazard_id)), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/incident-report.pdf")
+def incident_pdf(hazard_id: str):
+    hazard = enrich_hazards(ROOT, store, [hazard_report(hazard_id)])[0]
+    frames = (store.evidence_image(frame["id"]) for frame in store.evidence(hazard_id))
+    return Response(incident_report_pdf(hazard, frames), media_type="application/pdf", headers={
+        "Content-Disposition": 'inline; filename="roadwatch-incident-report.pdf"',
+        "Cache-Control": "no-store",
+    })
 
 
 @app.get("/api/evidence/{evidence_id}.jpg")

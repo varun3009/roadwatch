@@ -1,21 +1,7 @@
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from './vendor/vue.esm-browser.prod.js';
-import { api, go, requestReplay } from './shared.js';
-
-export const finite = (value) => value != null && value !== '' && Number.isFinite(Number(value));
-export const formatNumber = (value, digits = 1) => finite(value) ? Number(value).toFixed(digits) : 'Unknown';
-export const hazardClass = (item) => item.class_name || item.hazard_type || 'Other';
-
-export function coordinateText(item) {
-  const { latitude, longitude, location_reference: reference } = item;
-  if (!finite(latitude) || !finite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return 'GPS unavailable';
-  const label = reference === 'capture' ? 'Camera GPS: ' : reference === 'hazard' ? 'Reported hazard GPS: ' : '';
-  return label + formatNumber(latitude, 6) + ', ' + formatNumber(longitude, 6);
-}
-
-export function distanceText(item) {
-  if (finite(item.distance_m)) return formatNumber(item.distance_m) + (item.provisional ? ' m (provisional)' : ' m estimated');
-  return item.projection_reason ? 'Distance unavailable: ' + item.projection_reason : '';
-}
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { api, go, requestReplay } from '../shared.js';
+import { coordinateText, distanceText, finite, formatNumber, hazardClass } from '../hazard-format.js';
 
 const isPhoto = (file) => file && /\.(jpe?g|png|webp|bmp)$/i.test(file.name);
 const isVideo = (file) => file && /\.(mp4|mov|avi|mkv|webm|m4v)$/i.test(file.name);
@@ -68,133 +54,126 @@ function submissionData(form, file, automaticVideo, manual) {
   return data;
 }
 
-export default {
-  setup() {
-    const mode = ref('detect');
-    const manual = computed(() => mode.value === 'manual');
-    const file = shallowRef(null);
-    const previewUrl = ref('');
-    const useCalibration = ref(false);
-    const automaticVideo = computed(() => !manual.value && Boolean(isVideo(file.value)));
-    const fileLabel = computed(() => file.value?.name || (manual.value ? 'Add a photo or video · optional' : 'Choose a photo or video'));
-    const latitude = ref('');
-    const longitude = ref('');
-    const accuracy = ref('');
-    const locationReference = ref('capture');
-    const locationError = ref('');
-    const locating = ref(false);
-    const locationNote = computed(() => {
-      const note = locationReference.value === 'hazard'
-        ? 'A hazard point applies to all detections unless you supply a GPS track.'
-        : 'Camera coordinates give an approximate hazard location. For moving video, use a GPS track to vary the camera position.';
-      return automaticVideo.value ? note + ' Leave both fields blank to detect without GPS.' : note;
-    });
+const mode = ref('detect');
+const manual = computed(() => mode.value === 'manual');
+const file = shallowRef(null);
+const previewUrl = ref('');
+const useCalibration = ref(false);
+const automaticVideo = computed(() => !manual.value && Boolean(isVideo(file.value)));
+const fileLabel = computed(() => file.value?.name || (manual.value ? 'Add a photo or video · optional' : 'Choose a photo or video'));
+const latitude = ref('');
+const longitude = ref('');
+const accuracy = ref('');
+const locationReference = ref('capture');
+const locationError = ref('');
+const locating = ref(false);
+const locationNote = computed(() => {
+  const note = locationReference.value === 'hazard'
+    ? 'A hazard point applies to all detections unless you supply a GPS track.'
+    : 'Camera coordinates give an approximate hazard location. For moving video, use a GPS track to vary the camera position.';
+  return automaticVideo.value ? note + ' Leave both fields blank to detect without GPS.' : note;
+});
 
-    const job = shallowRef(null);
-    const pollError = ref('');
-    const resultPanel = ref(null);
-    const busy = computed(() => Boolean(job.value && !finished(job.value)));
-    const progress = computed(() => Math.min(100, Math.max(0, Number(job.value?.progress) || 0)));
-    const findings = computed(() => (job.value?.hazards || []).slice(0, 12));
-    const jobError = computed(() => job.value?.status === 'error' || Boolean(pollError.value));
-    const jobTitle = computed(() => ({
-      uploading: 'Uploading your evidence…',
-      queued: 'Your report is queued',
-      processing: 'Detecting road hazards…',
-      completed: 'Processing complete',
-      error: 'Your report needs attention',
-    }[job.value?.status] || 'Preparing your upload…'));
-    const jobMessage = computed(() => pollError.value || job.value?.error || job.value?.message || (progress.value.toFixed(0) + '% processed. You can keep this page open while the work continues.'));
-    let pollTimer;
-    let disposed = false;
+const job = shallowRef(null);
+const pollError = ref('');
+const resultPanel = ref(null);
+const busy = computed(() => Boolean(job.value && !finished(job.value)));
+const progress = computed(() => Math.min(100, Math.max(0, Number(job.value?.progress) || 0)));
+const findings = computed(() => (job.value?.hazards || []).slice(0, 12));
+const jobError = computed(() => job.value?.status === 'error' || Boolean(pollError.value));
+const jobTitle = computed(() => ({
+  uploading: 'Uploading your evidence…',
+  queued: 'Your report is queued',
+  processing: 'Detecting road hazards…',
+  completed: 'Processing complete',
+  error: 'Your report needs attention',
+}[job.value?.status] || 'Preparing your upload…'));
+const jobMessage = computed(() => pollError.value || job.value?.error || job.value?.message || (progress.value.toFixed(0) + '% processed. You can keep this page open while the work continues.'));
+let pollTimer;
+let disposed = false;
 
-    function summary(item) {
-      return [hazardClass(item), distanceText(item), coordinateText(item)].filter(Boolean).join(' · ');
+function summary(item) {
+  return [hazardClass(item), distanceText(item), coordinateText(item)].filter(Boolean).join(' · ');
+}
+
+function selectFile(event) {
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  file.value = event.target.files[0] || null;
+  previewUrl.value = isPhoto(file.value) || isVideo(file.value) ? URL.createObjectURL(file.value) : '';
+  useCalibration.value = false;
+}
+
+async function fillLocation() {
+  locating.value = true;
+  locationError.value = '';
+  try {
+    const position = await geolocation();
+    latitude.value = position.coords.latitude;
+    longitude.value = position.coords.longitude;
+    accuracy.value = Math.round(position.coords.accuracy * 10) / 10;
+    locationReference.value = 'capture';
+  } catch (error) {
+    locationError.value = error.message;
+  } finally {
+    locating.value = false;
+  }
+}
+
+function updateJob(result) {
+  job.value = result;
+  pollError.value = '';
+  if (finished(result)) sessionStorage.removeItem(pendingJobKey);
+}
+
+async function pollJob(id) {
+  if (disposed) return;
+  try {
+    updateJob(await api('/api/submissions/' + encodeURIComponent(id)));
+    if (!disposed && !finished(job.value)) pollTimer = setTimeout(() => pollJob(id), 1500);
+  } catch (error) {
+    if (disposed) return;
+    pollError.value = 'Could not read progress: ' + error.message + ' Retrying…';
+    pollTimer = setTimeout(() => pollJob(id), 5000);
+  }
+}
+
+async function submitHazard(event) {
+  if (busy.value) return;
+  try {
+    const data = submissionData(event.currentTarget, file.value, automaticVideo.value, manual.value);
+    updateJob({ status: 'uploading', progress: 0, message: 'Uploading to your local RoadWatch server…' });
+    await nextTick();
+    resultPanel.value?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const result = await api('/api/submissions', { method: 'POST', body: data });
+    updateJob(result);
+    if (result.id && !finished(result)) {
+      sessionStorage.setItem(pendingJobKey, result.id);
+      pollTimer = setTimeout(() => pollJob(result.id), 800);
     }
+  } catch (error) {
+    updateJob({ status: 'error', progress: 0, error: error.message });
+  }
+}
 
-    function selectFile(event) {
-      if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-      file.value = event.target.files[0] || null;
-      previewUrl.value = isPhoto(file.value) || isVideo(file.value) ? URL.createObjectURL(file.value) : '';
-      useCalibration.value = false;
-    }
+function openReplay() {
+  if (job.value?.session_id) requestReplay('session:' + job.value.session_id);
+}
 
-    async function fillLocation() {
-      locating.value = true;
-      locationError.value = '';
-      try {
-        const position = await geolocation();
-        latitude.value = position.coords.latitude;
-        longitude.value = position.coords.longitude;
-        accuracy.value = Math.round(position.coords.accuracy * 10) / 10;
-        locationReference.value = 'capture';
-      } catch (error) {
-        locationError.value = error.message;
-      } finally {
-        locating.value = false;
-      }
-    }
+onMounted(() => {
+  const pending = sessionStorage.getItem(pendingJobKey);
+  if (pending) {
+    updateJob({ status: 'processing', progress: 0 });
+    pollJob(pending);
+  }
+});
+onBeforeUnmount(() => {
+  disposed = true;
+  clearTimeout(pollTimer);
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+});
+</script>
 
-    function updateJob(result) {
-      job.value = result;
-      pollError.value = '';
-      if (finished(result)) sessionStorage.removeItem(pendingJobKey);
-    }
-
-    async function pollJob(id) {
-      if (disposed) return;
-      try {
-        updateJob(await api('/api/submissions/' + encodeURIComponent(id)));
-        if (!disposed && !finished(job.value)) pollTimer = setTimeout(() => pollJob(id), 1500);
-      } catch (error) {
-        if (disposed) return;
-        pollError.value = 'Could not read progress: ' + error.message + ' Retrying…';
-        pollTimer = setTimeout(() => pollJob(id), 5000);
-      }
-    }
-
-    async function submitHazard(event) {
-      if (busy.value) return;
-      try {
-        const data = submissionData(event.currentTarget, file.value, automaticVideo.value, manual.value);
-        updateJob({ status: 'uploading', progress: 0, message: 'Uploading to your local RoadWatch server…' });
-        await nextTick();
-        resultPanel.value?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        const result = await api('/api/submissions', { method: 'POST', body: data });
-        updateJob(result);
-        if (result.id && !finished(result)) {
-          sessionStorage.setItem(pendingJobKey, result.id);
-          pollTimer = setTimeout(() => pollJob(result.id), 800);
-        }
-      } catch (error) {
-        updateJob({ status: 'error', progress: 0, error: error.message });
-      }
-    }
-
-    function openReplay() {
-      if (job.value?.session_id) requestReplay('session:' + job.value.session_id);
-    }
-
-    onMounted(() => {
-      const pending = sessionStorage.getItem(pendingJobKey);
-      if (pending) {
-        updateJob({ status: 'processing', progress: 0 });
-        pollJob(pending);
-      }
-    });
-    onBeforeUnmount(() => {
-      disposed = true;
-      clearTimeout(pollTimer);
-      if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-    });
-
-    return {
-      go, mode, manual, file, isVideo, previewUrl, useCalibration, automaticVideo, fileLabel, selectFile,
-      latitude, longitude, accuracy, locationReference, locationError, locating, locationNote, fillLocation,
-      job, resultPanel, busy, progress, findings, jobError, jobTitle, jobMessage, summary, submitHazard, openReplay,
-    };
-  },
-  template: `
+<template>
     <section id="tab-submit" class="tab-panel" aria-labelledby="submit-title">
       <div class="page-heading">
         <div>
@@ -380,5 +359,4 @@ export default {
         </aside>
       </div>
     </section>
-  `,
-};
+</template>

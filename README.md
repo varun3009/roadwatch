@@ -4,26 +4,36 @@ A local road-hazard dashboard built around your `best.pt` YOLO model, supplied R
 
 ## Run
 
-From PowerShell in `E:\IS`:
+Run the backend and frontend in two PowerShell terminals from the repository root. Use Node.js 20.x (20.19 or later) or 22.12 or later for the frontend.
+
+**Terminal 1 — FastAPI backend on port 8000**
 
 ```powershell
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe run_roadwatch.py
 ```
 
-Open <http://127.0.0.1:8000>. Alternatively run `powershell -ExecutionPolicy Bypass -File .\start_roadwatch.ps1`. The launcher creates the virtual environment when absent. The app stays on this computer. Stop the server with Ctrl+C. Use `--port 8001` if 8000 is occupied.
+You can also start the backend with `powershell -ExecutionPolicy Bypass -File .\start_roadwatch.ps1`. FastAPI's interactive API docs are at <http://127.0.0.1:8000/docs>.
 
-## Editing the Vue frontend
+**Terminal 2 — Vue frontend on port 5173**
 
-FastAPI serves the frontend and the bundled Vue 3 runtime from `roadwatch/static/`. Edit a component and refresh the browser. The Python launcher serves the source modules directly, so there is no frontend build step.
+```powershell
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run dev
+```
 
-| What you want to edit | File |
-| --- | --- |
-| App shell and navigation | `index.html`, `main.js` |
-| Shared state, HTTP calls and the live connection | `shared.js` |
-| Live monitor and Leaflet map | `live.js` |
-| Uploads and detection replay | `submit.js`, `replay-view.js` |
-| Calibration and dataset records | `calibration.js`, `records.js` |
+Open the dashboard at <http://127.0.0.1:5173>. The first load after starting the backend can take longer while RoadWatch indexes local recordings. Both servers listen on loopback. Stop each server with Ctrl+C.
+
+To change the backend port, pass `--port 8001` to `run_roadwatch.py` and set `$env:ROADWATCH_API_PORT = '8001'` in the frontend terminal before starting Vite. To change the frontend port, run `npm.cmd --prefix frontend run dev -- --port 5174`.
+
+## Architecture
+
+- `frontend/src/` contains the Vue 3 app. Views in `components/` use the Composition API with `<script setup>`. Vite reloads changes during development.
+- `roadwatch/` contains the FastAPI backend, inference, replay, and persistence. The SQLite database is in `roadwatch_data/`.
+- Vite forwards `/api/`, `/video.mjpg`, and `/ws` to FastAPI. Relative URLs keep browser requests on the dashboard's origin.
+
+Run `npm.cmd --prefix frontend run build` to build the frontend into `frontend/dist/`. With the backend running, `npm.cmd --prefix frontend run preview` serves that build at <http://127.0.0.1:4173>.
 
 ## First session
 
@@ -34,7 +44,7 @@ FastAPI serves the frontend and the bundled Vue 3 runtime from `roadwatch/static
 5. Import your XLSX/CSV anomaly log in **Dataset & records**. Header aliases work automatically; optional mappings use canonical fields such as `latitude`, `longitude`, `hazard_type`, `recording_id`, and `time_s`. Export hazard results as an Excel-compatible CSV.
 6. In **Report a hazard**, choose **Detect from a photo or video** and select your file. For video, use **Configure camera** to save your lens and mount settings, return to the upload, and select **Apply saved camera calibration**. Click **Detect and save hazards**.
 7. Use **Detection replay** to play or seek through a dataset recording or uploaded video with YOLO overlays and a synchronized hazard log.
-8. In **Live monitor** or **Detection replay**, choose **Report hazard** on a finding to save its title, location description, priority, and observation notes locally. **Create incident report** opens a printable report with those details, the detection data, and saved evidence. Use **Print / save as PDF** to export it.
+8. In **Live monitor** or **Detection replay**, choose **Report hazard** on a finding to save its title, location description, priority, and observation notes locally. **Incident report PDF** opens the printable PDF with those details, the detection data, and saved evidence.
 
 The supplied model was inspected and contains **Longitudinal, Transverse, Alligator, Pothole**. It is not trained to detect bumps. A different local Ultralytics model can be selected from the UI, and its actual classes are read at session start.
 
@@ -54,6 +64,12 @@ Photos and manual reports require a location. For a video, you can enter one poi
 Photos accept up to **25 MiB / 24 megapixels**. Videos accept up to **250 MiB / five minutes**, with up to **900 sampled inference frames** during upload processing. Stop live detection before starting an upload. Manual reports let you record hazards outside the model's classes.
 
 Hazard records and JPEG evidence are stored in **`roadwatch_data/roadwatch.sqlite3`**, and originals are kept under **`roadwatch_data/uploads/`**. Replay draws YOLO boxes on each newly visited frame and shows hazards and their thumbnails beside the video. It reuses saved detections when revisiting a frame with the same source and settings. Playback targets up to five analyzed frames per second and has no audio.
+
+Open **Saved hazards** to browse recorded detections and manual reports. The anomaly and weather filters use fixed categories and show counts even when a category has no matches. Select multiple values, sort by time or location, and select a row for GPS, confidence, priority, notes, and evidence. **Incident report** opens a PDF with the saved details and available evidence frames.
+
+Saved RoadSens detections use the Unix nanosecond timestamps and elapsed seconds from `Accelerometer.csv`, with the recording's configured video-to-sensor offset. comma2k19 uses the recorded GPS frame clock. Live detections use their first logged time. When a capture clock is missing, the table labels the fallback time **First logged**.
+
+Weather is an hourly estimate. When the tab opens, RoadWatch sends coordinates rounded to two decimals and the detection date to the [Open-Meteo API](https://open-meteo.com/en/docs/historical-weather-api) and caches the result locally. Weather lookup requires GPS and a recording or live detection time. The free weather API is for non-commercial use.
 
 ## comma2k19
 

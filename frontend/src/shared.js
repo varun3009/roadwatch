@@ -1,9 +1,10 @@
-import { reactive } from './vendor/vue.esm-browser.prod.js';
+import { reactive } from 'vue';
 
 export const tabs = [
   ['live', 'Live monitor'],
   ['submit', 'Report a hazard'],
   ['replay', 'Detection replay'],
+  ['hazards', 'Saved hazards'],
   ['calibration', 'Camera calibration'],
   ['records', 'Dataset & records'],
 ];

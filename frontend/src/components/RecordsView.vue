@@ -1,5 +1,6 @@
-import { computed, reactive, ref } from './vendor/vue.esm-browser.prod.js';
-import { api, dashboard, datasetName, go, notify, refreshDatasets } from './shared.js';
+<script setup>
+import { computed, reactive, ref } from 'vue';
+import { api, dashboard, datasetName, go, notify, refreshDatasets } from '../shared.js';
 
 const mappingFields = [
   ['latitude', 'LATITUDE COLUMN', 'latitude'],
@@ -47,7 +48,160 @@ function position(reference) {
 const recordingDataset = recording => recording?.dataset_id || 'roadsens';
 const unlabeled = recording => Boolean(recording && (recording.has_labels === false || recordingDataset(recording) === 'comma2k19'));
 
-const RECORDS_TEMPLATE = `
+const downloadBusy = ref(false);
+const importing = ref(false);
+const importResult = ref('');
+const filename = ref('');
+const mapping = reactive({});
+const running = computed(() => dashboard.state?.status === 'running');
+const recordings = computed(() => (dashboard.recordings || []).filter(recording =>
+  dashboard.datasetFilter === 'all' || dashboard.datasetFilter === recordingDataset(recording)));
+const emptyRecordings = computed(() => {
+  if (!dashboard.ready) return 'Loading dataset…';
+  if (dashboard.datasetFilter === 'comma2k19') return 'No complete comma2k19 segments are available yet. Download progress appears above.';
+  return 'No recordings found for this dataset.';
+});
+const stats = computed(() => {
+  const dataset = dashboard.dataset || {};
+  const allRecordings = dashboard.recordings || [];
+  return [
+    ['Playable recordings', dataset.playable_recording_count ?? allRecordings.filter(row => row.video_path).length, 'of ' + (dataset.recording_count ?? allRecordings.length) + ' folders'],
+    ['Recorded anomaly events', dataset.reference_event_count ?? '—', 'Annotation.csv'],
+    ['Excel workbooks found', dataset.workbook_count ?? 0, dataset.workbook_count ? 'in dataset' : 'Upload to add yours'],
+  ];
+});
+const datasetCards = computed(() => (dashboard.datasets || []).map(dataset => {
+  const missing = Number(dataset.unlabeled_recording_count) || 0;
+  return { ...dataset, missing, unlabeled: dataset.has_labels === false || dataset.id === 'comma2k19'
+    || (missing > 0 && missing === Number(dataset.recording_count)) };
+}));
+const download = computed(() => {
+  const data = dashboard.download || {};
+  const status = data.status || 'idle';
+  const active = ['starting', 'downloading', 'verifying', 'extracting'].includes(status);
+  const total = Number(data.bytes_total) > 0 ? Number(data.bytes_total) : null;
+  const bytes = Math.max(0, Number(data.bytes_downloaded) || 0);
+  return {
+    status, active, total,
+    label: downloadLabels[status] || status,
+    progress: Math.min(bytes, total ?? bytes),
+    progressLabel: formatBytes(bytes) + ' of ' + formatBytes(total),
+    bytesLabel: formatBytes(bytes) + (total ? ' / ' + formatBytes(total) : ' downloaded · total size pending')
+      + (active && Number(data.bytes_per_second) > 0 ? ' · ' + formatBytes(data.bytes_per_second) + '/s' : ''),
+    filesLabel: (data.files_completed ?? 0) + (numeric(data.files_total) ? ' / ' + data.files_total : '') + ' files complete'
+      + (numeric(data.segments_ready) ? ' · ' + data.segments_ready + ' segments ready' : ''),
+    currentFile: data.current_file ? 'Current file: ' + data.current_file : '',
+    message: data.message || (status === 'paused' ? 'Download is paused. Existing files will be reused when you resume.' : ''),
+    actionLabel: status === 'error' ? 'Retry full download' : status === 'paused' ? 'Resume full download' : 'Download full dataset',
+  };
+});
+
+const references = computed(() => dashboard.references || []);
+const recordingId = computed(() => dashboard.selectedRecording);
+const selectedUnlabeled = computed(() => unlabeled(dashboard.selectedRecordingDetails?.recording
+  || dashboard.recordings?.find(recording => String(recording.id) === String(recordingId.value))));
+const referenceExplanation = computed(() => {
+  const issues = dashboard.dataset?.issues || [];
+  return issues.length
+    ? issues.join(' ') + ' Dataset event positions use the vehicle GPS at annotation time.'
+    : 'Dataset anomaly events use the vehicle position at the event time when available. Imported rows keep their supplied coordinates.';
+});
+const referenceRows = computed(() => references.value.slice(0, 500).map(reference => {
+  const coordinates = position(reference);
+  return {
+    id: String(reference.id ?? '—'),
+    hazard: className(reference),
+    latitude: coordinates?.[0] ?? '—',
+    longitude: coordinates?.[1] ?? '—',
+    timeLabel: (numeric(reference.time_s) ? time(reference.time_s) + ' · ' : '')
+      + (reference.recording_id ? 'Recording ' + reference.recording_id : 'Any recording'),
+    location: reference.location_kind === 'vehicle_at_annotation' ? 'Vehicle-at-event proxy'
+      : coordinates ? 'Supplied coordinates' : 'Time only · No GPS',
+  };
+}));
+
+function recordingInfo(recording) {
+  return [
+    datasetName(recordingDataset(recording)),
+    recording.video_path ? 'Video available' : 'Video missing',
+    recording.sensor_path || recording.has_gps ? 'GPS track' : 'No GPS track',
+    unlabeled(recording) ? 'Unlabeled · predictions only' : recording.annotation_path ? 'Anomaly annotations' : 'Labels unavailable',
+  ].join(' · ');
+}
+
+function openRecording(recording) {
+  if (running.value || !recording.video_path) return;
+  const id = String(recording.id);
+  dashboard.selectedRecording = id;
+  dashboard.openRecordingRequest = { id };
+  go('live');
+}
+
+async function refresh() {
+  if (dashboard.datasetsRefreshing || running.value) return;
+  dashboard.datasetRefreshStatus = '';
+  try {
+    await refreshDatasets();
+  } catch (error) {
+    dashboard.datasetRefreshStatus = error.message;
+    notify(error.message, true);
+  }
+}
+
+async function changeDownload(pause) {
+  if (downloadBusy.value) return;
+  downloadBusy.value = true;
+  try {
+    const route = pause ? 'stop' : 'start';
+    const result = await api('/api/datasets/download/' + route, {
+      method: 'POST',
+      ...(pause ? {} : { body: { scope: 'full' } }),
+    });
+    dashboard.download = result.download || result;
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    downloadBusy.value = false;
+  }
+}
+
+function chooseSpreadsheet(event) {
+  filename.value = event.currentTarget.files[0]?.name || '';
+}
+
+async function importReferences(event) {
+  if (importing.value) return;
+  const file = event.currentTarget.elements.file.files[0];
+  if (!file) {
+    notify('Choose an Excel workbook or CSV file.', true);
+    return;
+  }
+  const data = new FormData();
+  data.append('file', file);
+  data.append('mapping', JSON.stringify(Object.fromEntries(Object.entries(mapping).filter(([, value]) => value))));
+  importing.value = true;
+  try {
+    const result = await api('/api/references/import', { method: 'POST', body: data });
+    const imported = result.records || [];
+    importResult.value = imported.length + ' reference records imported.'
+      + (result.columns?.length ? '\nColumns: ' + result.columns.join(', ') : '')
+      + (result.issues?.length ? '\n' + result.issues.join('\n') : '');
+    if (!recordingId.value) {
+      dashboard.references = [...new Map([...references.value, ...imported].map(row => [row.id, row])).values()];
+    }
+    dashboard.referencesVersion += 1;
+    notify(imported.length
+      ? 'Reference records imported. Start a new session to use the updated matches.'
+      : 'No usable records were imported. Review the column mapping and messages below.', !imported.length);
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    importing.value = false;
+  }
+}
+</script>
+
+<template>
   <section id="tab-records" class="tab-panel" aria-labelledby="records-title">
     <div class="page-heading">
       <div><div class="eyebrow">CONNECT YOUR GROUND TRUTH</div><h1 id="records-title">Dataset & records</h1>
@@ -168,170 +322,4 @@ const RECORDS_TEMPLATE = `
       </div>
     </article>
   </section>
-
-`;
-
-export default {
-  name: 'DatasetRecords',
-  setup() {
-    const downloadBusy = ref(false);
-    const importing = ref(false);
-    const importResult = ref('');
-    const filename = ref('');
-    const mapping = reactive({});
-    const running = computed(() => dashboard.state?.status === 'running');
-    const recordings = computed(() => (dashboard.recordings || []).filter(recording =>
-      dashboard.datasetFilter === 'all' || dashboard.datasetFilter === recordingDataset(recording)));
-    const emptyRecordings = computed(() => {
-      if (!dashboard.ready) return 'Loading dataset…';
-      if (dashboard.datasetFilter === 'comma2k19') return 'No complete comma2k19 segments are available yet. Download progress appears above.';
-      return 'No recordings found for this dataset.';
-    });
-    const stats = computed(() => {
-      const dataset = dashboard.dataset || {};
-      const allRecordings = dashboard.recordings || [];
-      return [
-        ['Playable recordings', dataset.playable_recording_count ?? allRecordings.filter(row => row.video_path).length, 'of ' + (dataset.recording_count ?? allRecordings.length) + ' folders'],
-        ['Recorded anomaly events', dataset.reference_event_count ?? '—', 'Annotation.csv'],
-        ['Excel workbooks found', dataset.workbook_count ?? 0, dataset.workbook_count ? 'in dataset' : 'Upload to add yours'],
-      ];
-    });
-    const datasetCards = computed(() => (dashboard.datasets || []).map(dataset => {
-      const missing = Number(dataset.unlabeled_recording_count) || 0;
-      return { ...dataset, missing, unlabeled: dataset.has_labels === false || dataset.id === 'comma2k19'
-        || (missing > 0 && missing === Number(dataset.recording_count)) };
-    }));
-    const download = computed(() => {
-      const data = dashboard.download || {};
-      const status = data.status || 'idle';
-      const active = ['starting', 'downloading', 'verifying', 'extracting'].includes(status);
-      const total = Number(data.bytes_total) > 0 ? Number(data.bytes_total) : null;
-      const bytes = Math.max(0, Number(data.bytes_downloaded) || 0);
-      return {
-        status, active, total,
-        label: downloadLabels[status] || status,
-        progress: Math.min(bytes, total ?? bytes),
-        progressLabel: formatBytes(bytes) + ' of ' + formatBytes(total),
-        bytesLabel: formatBytes(bytes) + (total ? ' / ' + formatBytes(total) : ' downloaded · total size pending')
-          + (active && Number(data.bytes_per_second) > 0 ? ' · ' + formatBytes(data.bytes_per_second) + '/s' : ''),
-        filesLabel: (data.files_completed ?? 0) + (numeric(data.files_total) ? ' / ' + data.files_total : '') + ' files complete'
-          + (numeric(data.segments_ready) ? ' · ' + data.segments_ready + ' segments ready' : ''),
-        currentFile: data.current_file ? 'Current file: ' + data.current_file : '',
-        message: data.message || (status === 'paused' ? 'Download is paused. Existing files will be reused when you resume.' : ''),
-        actionLabel: status === 'error' ? 'Retry full download' : status === 'paused' ? 'Resume full download' : 'Download full dataset',
-      };
-    });
-
-    const references = computed(() => dashboard.references || []);
-    const recordingId = computed(() => dashboard.selectedRecording);
-    const selectedUnlabeled = computed(() => unlabeled(dashboard.selectedRecordingDetails?.recording
-      || dashboard.recordings?.find(recording => String(recording.id) === String(recordingId.value))));
-    const referenceExplanation = computed(() => {
-      const issues = dashboard.dataset?.issues || [];
-      return issues.length
-        ? issues.join(' ') + ' Dataset event positions use the vehicle GPS at annotation time.'
-        : 'Dataset anomaly events use the vehicle position at the event time when available. Imported rows keep their supplied coordinates.';
-    });
-    const referenceRows = computed(() => references.value.slice(0, 500).map(reference => {
-      const coordinates = position(reference);
-      return {
-        id: String(reference.id ?? '—'),
-        hazard: className(reference),
-        latitude: coordinates?.[0] ?? '—',
-        longitude: coordinates?.[1] ?? '—',
-        timeLabel: (numeric(reference.time_s) ? time(reference.time_s) + ' · ' : '')
-          + (reference.recording_id ? 'Recording ' + reference.recording_id : 'Any recording'),
-        location: reference.location_kind === 'vehicle_at_annotation' ? 'Vehicle-at-event proxy'
-          : coordinates ? 'Supplied coordinates' : 'Time only · No GPS',
-      };
-    }));
-
-    function recordingInfo(recording) {
-      return [
-        datasetName(recordingDataset(recording)),
-        recording.video_path ? 'Video available' : 'Video missing',
-        recording.sensor_path || recording.has_gps ? 'GPS track' : 'No GPS track',
-        unlabeled(recording) ? 'Unlabeled · predictions only' : recording.annotation_path ? 'Anomaly annotations' : 'Labels unavailable',
-      ].join(' · ');
-    }
-
-    function openRecording(recording) {
-      if (running.value || !recording.video_path) return;
-      const id = String(recording.id);
-      dashboard.selectedRecording = id;
-      dashboard.openRecordingRequest = { id };
-      go('live');
-    }
-
-    async function refresh() {
-      if (dashboard.datasetsRefreshing || running.value) return;
-      dashboard.datasetRefreshStatus = '';
-      try {
-        await refreshDatasets();
-      } catch (error) {
-        dashboard.datasetRefreshStatus = error.message;
-        notify(error.message, true);
-      }
-    }
-
-    async function changeDownload(pause) {
-      if (downloadBusy.value) return;
-      downloadBusy.value = true;
-      try {
-        const route = pause ? 'stop' : 'start';
-        const result = await api('/api/datasets/download/' + route, {
-          method: 'POST',
-          ...(pause ? {} : { body: { scope: 'full' } }),
-        });
-        dashboard.download = result.download || result;
-      } catch (error) {
-        notify(error.message, true);
-      } finally {
-        downloadBusy.value = false;
-      }
-    }
-
-    function chooseSpreadsheet(event) {
-      filename.value = event.currentTarget.files[0]?.name || '';
-    }
-
-    async function importReferences(event) {
-      if (importing.value) return;
-      const file = event.currentTarget.elements.file.files[0];
-      if (!file) {
-        notify('Choose an Excel workbook or CSV file.', true);
-        return;
-      }
-      const data = new FormData();
-      data.append('file', file);
-      data.append('mapping', JSON.stringify(Object.fromEntries(Object.entries(mapping).filter(([, value]) => value))));
-      importing.value = true;
-      try {
-        const result = await api('/api/references/import', { method: 'POST', body: data });
-        const imported = result.records || [];
-        importResult.value = imported.length + ' reference records imported.'
-          + (result.columns?.length ? '\nColumns: ' + result.columns.join(', ') : '')
-          + (result.issues?.length ? '\n' + result.issues.join('\n') : '');
-        if (!recordingId.value) {
-          dashboard.references = [...new Map([...references.value, ...imported].map(row => [row.id, row])).values()];
-        }
-        dashboard.referencesVersion += 1;
-        notify(imported.length
-          ? 'Reference records imported. Start a new session to use the updated matches.'
-          : 'No usable records were imported. Review the column mapping and messages below.', !imported.length);
-      } catch (error) {
-        notify(error.message, true);
-      } finally {
-        importing.value = false;
-      }
-    }
-
-    return { dashboard, datasetName, stats, datasetCards, download, downloadBusy, changeDownload,
-      running, recordings, emptyRecordings, recordingInfo, unlabeled, openRecording,
-      refresh, mappingFields, mapping, filename, chooseSpreadsheet, importing,
-      importResult, importReferences, references, recordingId, selectedUnlabeled, referenceExplanation,
-      referenceRows };
-  },
-  template: RECORDS_TEMPLATE,
-};
-
+</template>

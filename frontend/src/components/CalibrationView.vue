@@ -1,5 +1,6 @@
-import { computed, reactive, ref, watch } from './vendor/vue.esm-browser.prod.js';
-import { api, dashboard, go, notify } from './shared.js';
+<script setup>
+import { computed, reactive, ref, watch } from 'vue';
+import { api, dashboard, go, notify } from '../shared.js';
 
 const groups = [
   {
@@ -55,7 +56,100 @@ const groups = [
 
 const paths = [...groups.flatMap(group => group.fields.map(field => field.path)), 'calibration.verified'];
 
-const CALIBRATION_TEMPLATE = `
+const draft = reactive({});
+const distortion = ref('');
+const saving = ref(false);
+const calibrating = ref(false);
+const checkerboardResult = ref('Intrinsics will populate above for review. Save them when ready.');
+const recordingDetails = computed(() => dashboard.selectedRecordingDetails);
+const showDatasetCalibration = computed(() => !dashboard.fromVideoUpload
+  && recordingDetails.value?.recording?.dataset_id === 'comma2k19');
+const datasetExplanation = computed(() => {
+  const details = recordingDetails.value;
+  const camera = details?.calibration;
+  const summary = camera ? 'Camera model: ' + camera.width + ' × ' + camera.height + ' px, fx '
+    + camera.fx.toFixed(1) + ', fy ' + camera.fy.toFixed(1) + '. Principal point: ('
+    + camera.cx.toFixed(1) + ', ' + camera.cy.toFixed(1) + ') px. Assumed height: '
+    + camera.height_m.toFixed(2) + ' m. ' : '';
+  const orientation = details?.recording?.camera_pose_available === false
+    ? 'Synchronized camera orientation is unavailable for this segment.'
+    : 'Published intrinsics and synchronized camera orientation apply automatically.';
+  return summary + orientation + ' Change Height above road below to adjust the distance scale. '
+    + 'The saved lens values and mounting angles continue to configure your own camera and RoadSens recordings. '
+    + 'Distance and hazard GPS remain provisional.';
+});
+
+watch(() => dashboard.config, config => {
+  if (!config?.calibration) return;
+  for (const path of paths) {
+    const [section, key] = path.split('.');
+    draft[path] = key ? config[section][key] : config[section];
+  }
+  distortion.value = config.calibration.distortion.join(', ');
+}, { immediate: true });
+
+async function save() {
+  if (saving.value || !dashboard.config) return;
+  if (dashboard.state?.status === 'running') {
+    notify('Stop detection before changing camera calibration or inference settings.', true);
+    return;
+  }
+  saving.value = true;
+  try {
+    const coefficients = distortion.value.split(/[\s,]+/).filter(Boolean).map(Number);
+    if (!coefficients.every(Number.isFinite) || ![4, 5, 8, 12, 14].includes(coefficients.length)) {
+      throw new Error('Enter 4, 5, 8, 12, or 14 numeric OpenCV distortion coefficients.');
+    }
+    const saved = {
+      ...dashboard.config,
+      calibration: { ...dashboard.config.calibration, distortion: coefficients },
+      detection: { ...dashboard.config.detection },
+      pose: { ...dashboard.config.pose },
+    };
+    for (const path of paths) {
+      const [section, key] = path.split('.');
+      const value = typeof draft[path] === 'string' ? draft[path].trim() : draft[path];
+      if (key) saved[section][key] = value;
+      else saved[section] = value;
+    }
+    const result = await api('/api/config', { method: 'POST', body: saved });
+    dashboard.config = result.config || result;
+    dashboard.model = { path: dashboard.config.detection.model_path, classes: [], status: 'Load on start' };
+    notify('Configuration saved. Start a new detection session to use these settings.');
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function calculate(event) {
+  if (calibrating.value) return;
+  if (event.currentTarget.elements.images.files.length < 3) {
+    notify('Select at least three checkerboard images from different angles. More varied views improve lens calibration.', true);
+    return;
+  }
+  const data = new FormData(event.currentTarget);
+  calibrating.value = true;
+  try {
+    const result = await api('/api/calibration/checkerboard', { method: 'POST', body: data });
+    for (const [key, value] of Object.entries(result.calibration || {})) {
+      if (key === 'distortion') distortion.value = value.join(', ');
+      else if ('calibration.' + key in draft) draft['calibration.' + key] = value;
+    }
+    draft['calibration.verified'] = false;
+    checkerboardResult.value = 'Reprojection RMS: ' + Number(result.rms_px).toFixed(3)
+      + ' px. Intrinsics populated above. Verify mounting geometry, then save configuration.';
+    notify('Checkerboard intrinsics calculated. Review the values above and save configuration.');
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    calibrating.value = false;
+  }
+}
+</script>
+
+<template>
   <section id="tab-calibration" class="tab-panel" aria-labelledby="calibration-title">
     <div class="page-heading">
       <div><div class="eyebrow">A MEASURED FOUNDATION</div><h1 id="calibration-title">Camera calibration</h1>
@@ -127,107 +221,4 @@ const CALIBRATION_TEMPLATE = `
       </form>
     </article>
   </section>
-
-`;
-
-export default {
-  name: 'CameraCalibration',
-  setup() {
-    const draft = reactive({});
-    const distortion = ref('');
-    const saving = ref(false);
-    const calibrating = ref(false);
-    const checkerboardResult = ref('Intrinsics will populate above for review. Save them when ready.');
-    const recordingDetails = computed(() => dashboard.selectedRecordingDetails);
-    const showDatasetCalibration = computed(() => !dashboard.fromVideoUpload
-      && recordingDetails.value?.recording?.dataset_id === 'comma2k19');
-    const datasetExplanation = computed(() => {
-      const details = recordingDetails.value;
-      const camera = details?.calibration;
-      const summary = camera ? 'Camera model: ' + camera.width + ' × ' + camera.height + ' px, fx '
-        + camera.fx.toFixed(1) + ', fy ' + camera.fy.toFixed(1) + '. Principal point: ('
-        + camera.cx.toFixed(1) + ', ' + camera.cy.toFixed(1) + ') px. Assumed height: '
-        + camera.height_m.toFixed(2) + ' m. ' : '';
-      const orientation = details?.recording?.camera_pose_available === false
-        ? 'Synchronized camera orientation is unavailable for this segment.'
-        : 'Published intrinsics and synchronized camera orientation apply automatically.';
-      return summary + orientation + ' Change Height above road below to adjust the distance scale. '
-        + 'The saved lens values and mounting angles continue to configure your own camera and RoadSens recordings. '
-        + 'Distance and hazard GPS remain provisional.';
-    });
-
-    watch(() => dashboard.config, config => {
-      if (!config?.calibration) return;
-      for (const path of paths) {
-        const [section, key] = path.split('.');
-        draft[path] = key ? config[section][key] : config[section];
-      }
-      distortion.value = config.calibration.distortion.join(', ');
-    }, { immediate: true });
-
-    async function save() {
-      if (saving.value || !dashboard.config) return;
-      if (dashboard.state?.status === 'running') {
-        notify('Stop detection before changing camera calibration or inference settings.', true);
-        return;
-      }
-      saving.value = true;
-      try {
-        const coefficients = distortion.value.split(/[\s,]+/).filter(Boolean).map(Number);
-        if (!coefficients.every(Number.isFinite) || ![4, 5, 8, 12, 14].includes(coefficients.length)) {
-          throw new Error('Enter 4, 5, 8, 12, or 14 numeric OpenCV distortion coefficients.');
-        }
-        const saved = {
-          ...dashboard.config,
-          calibration: { ...dashboard.config.calibration, distortion: coefficients },
-          detection: { ...dashboard.config.detection },
-          pose: { ...dashboard.config.pose },
-        };
-        for (const path of paths) {
-          const [section, key] = path.split('.');
-          const value = typeof draft[path] === 'string' ? draft[path].trim() : draft[path];
-          if (key) saved[section][key] = value;
-          else saved[section] = value;
-        }
-        const result = await api('/api/config', { method: 'POST', body: saved });
-        dashboard.config = result.config || result;
-        dashboard.model = { path: dashboard.config.detection.model_path, classes: [], status: 'Load on start' };
-        notify('Configuration saved. Start a new detection session to use these settings.');
-      } catch (error) {
-        notify(error.message, true);
-      } finally {
-        saving.value = false;
-      }
-    }
-
-    async function calculate(event) {
-      if (calibrating.value) return;
-      if (event.currentTarget.elements.images.files.length < 3) {
-        notify('Select at least three checkerboard images from different angles. More varied views improve lens calibration.', true);
-        return;
-      }
-      const data = new FormData(event.currentTarget);
-      calibrating.value = true;
-      try {
-        const result = await api('/api/calibration/checkerboard', { method: 'POST', body: data });
-        for (const [key, value] of Object.entries(result.calibration || {})) {
-          if (key === 'distortion') distortion.value = value.join(', ');
-          else if ('calibration.' + key in draft) draft['calibration.' + key] = value;
-        }
-        draft['calibration.verified'] = false;
-        checkerboardResult.value = 'Reprojection RMS: ' + Number(result.rms_px).toFixed(3)
-          + ' px. Intrinsics populated above. Verify mounting geometry, then save configuration.';
-        notify('Checkerboard intrinsics calculated. Review the values above and save configuration.');
-      } catch (error) {
-        notify(error.message, true);
-      } finally {
-        calibrating.value = false;
-      }
-    }
-
-    return { dashboard, go, groups, draft, distortion, saving, calibrating, checkerboardResult,
-      showDatasetCalibration, datasetExplanation, save, calculate };
-  },
-  template: CALIBRATION_TEMPLATE,
-};
-
+</template>

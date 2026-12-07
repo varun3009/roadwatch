@@ -1,10 +1,14 @@
 """API/settings/persistence regression checks, without requiring a webcam."""
 import copy
+import io
 import tempfile
 from pathlib import Path
 
+import httpx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from roadwatch.config import defaults, validate_config
 from roadwatch.storage import Store
@@ -142,6 +146,114 @@ def test_reporting_unknown_hazard_returns_404(client):
 def test_cross_origin_control_rejected(client):
     response = client.post("/api/session/stop", headers={"Origin": "https://unrelated.invalid"})
     assert response.status_code == 403
+
+
+def test_saved_hazards_weather_uses_live_detection_hour_and_reuses_local_cache(client, monkeypatch):
+    for identity, stamp in (("first", "2025-07-25 02:31:00"), ("second", "2025-07-25 03:20:00")):
+        module.store.save_hazard("session", {"id": identity, "source_type": "camera",
+                                             "latitude": 24.3757, "longitude": 88.6226})
+        with module.store.connect() as db:
+            db.execute("UPDATE hazards SET created_at=? WHERE id=?", (stamp, identity))
+    module.store.save_hazard("session", {"id": "no-time", "latitude": 24.3757, "longitude": 88.6226})
+    calls = []
+
+    def weather(url, *, params, timeout):
+        calls.append((url, params))
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"hourly": {
+            "time": ["2025-07-25T02:00", "2025-07-25T03:00"],
+            "weather_code": [61, 3], "temperature_2m": [25.5, 26],
+        }})
+
+    monkeypatch.setattr("roadwatch.weather.httpx.get", weather)
+    saved = client.get("/api/hazards").json()
+    assert {"Pothole", "Longitudinal crack", "Unknown"} <= set(saved["hazard_types"])
+    assert {"Clear", "Rain", "Snow", "Unknown"} <= set(saved["weather_conditions"])
+    rows = {row["id"]: row for row in saved["hazards"]}
+    assert rows["no-time"]["hazard_category"] == "Unknown"
+    assert rows["first"]["detected_at"] == "2025-07-25T02:31:00+00:00"
+    assert rows["first"]["detection_time_basis"] == "live"
+    assert rows["first"]["weather_status"] == "pending"
+    assert rows["no-time"]["weather_status"] == "unavailable"
+    assert calls == []
+    first = client.post("/api/hazard-weather", params={"hazard_id": "first"}).json()["weather"]
+    second = client.post("/api/hazard-weather", params={"hazard_id": "second"}).json()["weather"]
+    assert first == {"condition": "Rain", "temperature_c": 25.5, "time_utc": "2025-07-25T02:00:00Z",
+                     "source": "Open-Meteo"}
+    assert second["condition"] == "Overcast"
+    assert len(calls) == 1
+    url, params = calls[0]
+    assert url == "https://archive-api.open-meteo.com/v1/archive"
+    assert (params["latitude"], params["longitude"], params["start_date"]) == (24.38, 88.62, "2025-07-25")
+    assert client.get("/api/hazards").json()["hazards"][-1]["weather"] == first
+
+    # Editing report details keeps the source time and its cached weather.
+    assert client.put("/api/hazard-report?hazard_id=first", json={"title": "Updated"}).status_code == 200
+    assert client.get("/api/hazards").json()["hazards"][-1]["weather"] == first
+
+
+def test_roadsens_observation_clock_and_weather_outage(client, tmp_path, monkeypatch):
+    recording_id = "33 (Normal Road)"
+    recording = tmp_path / "Raw Data" / recording_id
+    recording.mkdir(parents=True)
+    (recording / "Accelerometer.csv").write_text(
+        "time,seconds_elapsed\n1753414312467035400,0.059035400390625\n"
+        "1753414312472416300,0.064416259765625\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    module.store.save_hazard("session", {"id": "road", "dataset_id": "roadsens", "recording_id": recording_id,
+                                         "first_seen_s": 2, "latitude": 24, "longitude": 88})
+    module.store.save_hazard_report("road", {"observed_at": "2002-01-01T00:00:00Z"})
+    row = client.get("/api/hazards").json()["hazards"][0]
+    assert row["detected_at"] == "2025-07-25T03:31:54.408000+00:00"
+    assert row["detection_time_basis"] == "recording"
+    assert "observed_at" not in row
+    assert client.put("/api/hazard-report?hazard_id=road", json={"observed_at": "2002-01-01T00:00:00Z"}).status_code == 422
+    html = client.get("/api/incident-report?hazard_id=road").text
+    assert "2025-07-25 03:31:54.408000 UTC (recording time)" in html
+    assert "Observed at" not in html
+    assert row["weather_status"] == "pending"
+
+    def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr("roadwatch.weather.httpx.get", offline)
+    assert client.post("/api/hazard-weather?hazard_id=road").status_code == 503
+    assert client.get("/api/hazards").json()["hazards"][0]["weather_status"] == "pending"
+
+
+def test_comma_saved_hazard_uses_recording_gps_time(client, tmp_path, monkeypatch):
+    segment = tmp_path / "datasets" / "comma2k19" / "Chunk_1" / "route" / "0"
+    pose = segment / "global_pose"
+    pose.mkdir(parents=True)
+    np.save(pose / "frame_gps_times.npy", [[2012, 161509.4]])
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    module.store.start_session("comma", "dataset", {})
+    module.store.session_update("comma", source_path=str(segment / "video.hevc"))
+    module.store.save_hazard("comma", {"id": "comma:4", "dataset_id": "comma2k19", "session_id": "comma",
+                                       "class_name": "Longitudinal",
+                                       "first_video_time_s": 2.5, "latitude": 37.5, "longitude": -122.4})
+    row = client.get("/api/hazards").json()["hazards"][0]
+    assert row["hazard_category"] == "Longitudinal crack"
+    assert row["class_name"] == "Longitudinal"
+    assert row["detected_at"] == "2018-07-30T20:51:33.900000+00:00"
+    assert row["detection_time_basis"] == "recording"
+    assert row["weather_status"] == "pending"
+
+
+def test_incident_report_opens_as_pdf_with_saved_evidence(client):
+    module.store.save_hazard("session", {"id": "report:pdf", "class_name": "Pothole", "title": "Main & Elm",
+                                         "notes": "<water>\nVehicle passed safely", "latitude": 24, "longitude": 88})
+    image = io.BytesIO()
+    Image.new("RGB", (160, 90), "#145548").save(image, format="JPEG")
+    module.store.save_evidence("report:pdf", image.getvalue(), {"frame_index": 2, "time_s": 1.4})
+    module.store.save_evidence("report:pdf", b"invalid old frame", {"frame_index": 3})
+    response = client.get("/api/incident-report.pdf", params={"hazard_id": "report:pdf"})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["content-disposition"].startswith("inline;")
+    assert response.content.startswith(b"%PDF-")
+    assert b"/Subtype /Image" in response.content
+    assert client.get("/api/incident-report.pdf?hazard_id=missing").status_code == 404
 
 
 def test_websocket_state(client):

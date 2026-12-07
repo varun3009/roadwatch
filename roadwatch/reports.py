@@ -1,9 +1,15 @@
 """Local hazard report details and printable incident reports."""
 from html import escape
+from io import BytesIO
 from math import isfinite
 from typing import Literal
 
+from PIL import Image as PillowImage
 from pydantic import BaseModel, ConfigDict, Field
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
 class HazardReport(BaseModel):
@@ -21,8 +27,17 @@ def _number(value, format_spec):
     return "Unavailable"
 
 
-def incident_report_html(hazard, evidence):
-    hazard_type = hazard.get("class_name") or hazard.get("hazard_type") or "Road hazard"
+def _utc_label(value):
+    if not value:
+        return "Unavailable"
+    return value.replace("T", " ").removesuffix("+00:00").removesuffix("Z") + " UTC"
+
+
+def _report_details(hazard):
+    original = hazard.get("class_name") or hazard.get("hazard_type")
+    hazard_type = hazard.get("hazard_category")
+    if not hazard_type or hazard_type == "Other":
+        hazard_type = original or "Road hazard"
     title = hazard.get("title") or hazard_type
     source = {"camera": "Live camera", "stream": "Live stream", "file": "Video file", "dataset": "Dataset recording",
               "replay_detection": "Detection replay", "manual": "Manual observation",
@@ -38,19 +53,37 @@ def incident_report_html(hazard, evidence):
     distance = _number(hazard.get("distance_m"), ".1f")
     if distance != "Unavailable":
         distance += " m (provisional)" if hazard.get("provisional", True) else " m (estimated)"
+    weather = hazard.get("weather")
+    weather_label = "Unavailable"
+    if weather:
+        weather_label = weather["condition"]
+        if weather["temperature_c"] is not None:
+            weather_label += f" / {weather['temperature_c']:g} °C"
+        weather_label += f" ({_utc_label(weather['time_utc'])}, {weather['source']} estimate)"
+    detected_at = _utc_label(hazard.get("detected_at") or hazard.get("created_at"))
+    time_basis = hazard.get("detection_time_basis")
+    if detected_at != "Unavailable" and time_basis in ("recording", "logged"):
+        detected_at += " (recording time)" if time_basis == "recording" else " (first logged)"
     rows = [
         ("Hazard ID", hazard["id"]),
         ("Hazard type", hazard_type),
         ("Source", source),
         ("Recording", hazard.get("recording_id") or "Unavailable"),
-        ("First logged (UTC)", hazard.get("created_at") or "Unavailable"),
+        ("Detection time", detected_at),
         ("First seen in footage", time_s + " s" if time_s != "Unavailable" else time_s),
         ("GPS coordinates", coordinates),
         ("Reported GPS accuracy (m)", _number(hazard.get("gps_accuracy_m"), ".1f")),
+        ("Weather", weather_label),
         ("Estimated distance", distance),
         ("Model confidence", _number(hazard.get("confidence"), ".0%")),
         ("Priority", str(hazard.get("severity", "medium")).capitalize()),
+        ("Status", str(hazard.get("status", "open")).capitalize()),
     ]
+    return title, rows, location_basis
+
+
+def incident_report_html(hazard, evidence):
+    title, rows, location_basis = _report_details(hazard)
     details = "".join(f"<div><dt>{label}</dt><dd>{escape(str(value))}</dd></div>" for label, value in rows)
     photos = []
     for number, frame in enumerate(evidence, 1):
@@ -101,3 +134,109 @@ button {{ font: inherit; padding: .45em .85em; background: #166457; color: white
 <p class="notes">{escape(str(hazard.get('notes') or 'No observation notes added.'))}</p>
 <h2>Evidence ({len(photos)})</h2><div class="photos">{photos_html}</div>
 </main></body></html>"""
+
+
+def incident_report_pdf(hazard, frames):
+    title, details, location_basis = _report_details(hazard)
+    dark = colors.HexColor("#162c35")
+    teal = colors.HexColor("#166457")
+    muted = colors.HexColor("#426166")
+    styles = {
+        "brand": ParagraphStyle("Brand", fontName="Helvetica-Bold", fontSize=9, leading=13, textColor=teal),
+        "title": ParagraphStyle("Title", fontName="Helvetica-Bold", fontSize=26, leading=30, textColor=dark, spaceAfter=8),
+        "subject": ParagraphStyle("Subject", fontSize=13, leading=17, textColor=dark, spaceAfter=12),
+        "heading": ParagraphStyle("Section", fontName="Helvetica-Bold", fontSize=11, leading=15,
+                                  textColor=teal, spaceBefore=10, spaceAfter=5, keepWithNext=True),
+        "body": ParagraphStyle("Body", fontSize=10, leading=14, textColor=dark, spaceAfter=6),
+        "cell": ParagraphStyle("Detail", fontSize=9, leading=12, textColor=dark),
+        "caption": ParagraphStyle("Caption", fontSize=9, leading=13, textColor=muted, spaceBefore=3),
+    }
+
+    def markup(value):
+        lines = str(value).splitlines()
+        return "<br/>".join(escape("".join(c for c in line if c >= " " or c == "\t")) for line in lines)
+
+    def paragraph(value, style="body"):
+        return Paragraph(markup(value), styles[style])
+
+    output = BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=letter, topMargin=44, bottomMargin=42,
+                            leftMargin=46, rightMargin=46, title="RoadWatch Incident Report", author="RoadWatch")
+    cells = [Paragraph(f"<b>{label}</b><br/>{markup(value)}", styles["cell"]) for label, value in details]
+    if len(cells) % 2:
+        cells.append("")
+    rows = [cells[i:i + 2] for i in range(0, len(cells), 2)]
+    table = Table(rows, colWidths=[(doc.width - 12) / 2] * 2, hAlign="LEFT")
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f1f7f6")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.5, colors.white),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    content = [
+        paragraph("ROADWATCH", "brand"), paragraph("Incident report", "title"), paragraph(title, "subject"), table,
+        Spacer(1, 7), paragraph(location_basis or "Location details unavailable."),
+        paragraph("Observation details", "heading"),
+        paragraph(hazard.get("address") or "Street or landmark unavailable."),
+        paragraph(hazard.get("notes") or "No observation notes added."),
+    ]
+
+    photos = []
+    for frame in frames:
+        if frame is None:
+            continue
+        jpeg, metadata = frame
+        buffer = BytesIO()
+        try:
+            with PillowImage.open(BytesIO(jpeg)) as photo:
+                photo.thumbnail((960, 720))
+                photo.convert("RGB").save(buffer, format="JPEG", quality=85)
+                width, height = photo.size
+        except (OSError, ValueError, PillowImage.DecompressionBombError):
+            continue
+        buffer.seek(0)
+        caption = f"Evidence {len(photos) + 1}"
+        if metadata.get("frame_index") is not None:
+            caption += f" / Frame {metadata['frame_index']}"
+        if _number(metadata.get("time_s"), ".2f") != "Unavailable":
+            caption += f" / {metadata['time_s']:.2f} s"
+        photos.append((buffer, width, height, caption))
+    content.append(paragraph(f"Evidence ({len(photos)})", "heading"))
+    if photos:
+        columns = 2 if len(photos) > 1 else 1
+        cell_width = (doc.width - 12) / columns
+        photo_cells = []
+        for buffer, width, height, caption in photos:
+            scale = min((cell_width - 12) / width, 180 / height)
+            photo_cells.append([
+                Image(buffer, width=width * scale, height=height * scale, hAlign="LEFT"),
+                paragraph(caption, "caption"),
+            ])
+        photo_rows = [photo_cells[i:i + columns] for i in range(0, len(photo_cells), columns)]
+        if len(photo_rows[-1]) < columns:
+            photo_rows[-1].append("")
+        gallery = Table(photo_rows, colWidths=[cell_width] * columns, hAlign="LEFT")
+        gallery.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ]))
+        content.append(gallery)
+    else:
+        content.append(paragraph("No evidence frames available for this hazard."))
+
+    def page_chrome(canvas, document):
+        width, height = document.pagesize
+        canvas.setFillColor(teal)
+        canvas.rect(0, height - 5, width, 5, fill=1, stroke=0)
+        canvas.setStrokeColor(colors.HexColor("#d5e3e0"))
+        canvas.line(46, 34, width - 46, 34)
+        canvas.setFillColor(muted)
+        canvas.setFont("Helvetica", 8)
+        canvas.drawString(46, 22, "RoadWatch | Incident report")
+        canvas.drawRightString(width - 46, 22, str(document.page))
+
+    doc.build(content, onFirstPage=page_chrome, onLaterPages=page_chrome)
+    return output.getvalue()

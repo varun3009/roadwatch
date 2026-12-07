@@ -5,7 +5,7 @@ Verified locally against the supplied model and source data. RoadSens uses the d
 ## Automated checks
 
 - Run `python -m pytest -q` to verify the current checkout.
-- The Vue dashboard is served directly from `roadwatch/static/`. Check module syntax with `node --check` and verify navigation, live detection, uploads, calibration and replay in a browser.
+- Run `npm.cmd --prefix frontend run build` to compile the Vue dashboard. Start Vite on port 5173 and FastAPI on port 8000, then verify navigation, live detection, uploads, calibration and replay through the Vite URL.
 - Tests cover known camera/road geometry, heading and mounting signs, checkerboard intrinsics recovery, invalid projections, sparse GPS gaps, workbook mappings, duplicate event windows, import provenance, timestamp freshness, tracking identity and classification changes, persistence and HTTP/WebSocket behavior.
 - comma2k19 checks also cover native frame clocks, ECEF/quaternion projection, unlabeled reference isolation, GNSS fallback, source-specific calibration, chunk discovery/deduplication, resumable HTTP transfers, publisher hashes, safe ZIP extraction, CRC failures, concurrent status writes, pause controls and worker error propagation.
 

@@ -37,6 +37,8 @@ class Store:
                     UNIQUE(hazard_id, frame_key));
                 CREATE INDEX IF NOT EXISTS evidence_hazard_idx ON hazard_evidence(hazard_id,id);
                 CREATE INDEX IF NOT EXISTS hazards_session_idx ON hazards(session_id);
+                CREATE TABLE IF NOT EXISTS weather_days (
+                    location_day TEXT PRIMARY KEY, hourly TEXT NOT NULL);
                 CREATE TRIGGER IF NOT EXISTS evidence_ten_frame_limit
                 BEFORE INSERT ON hazard_evidence
                 WHEN (SELECT COUNT(*) FROM hazard_evidence WHERE hazard_id=NEW.hazard_id)>=10
@@ -92,6 +94,7 @@ class Store:
     @staticmethod
     def _hazard_value(row):
         value = json.loads(row[0])
+        value.pop("observed_at", None)
         # Keep user-entered details separate from updates by the detector.
         review = json.loads(row[3]) if row[3] else {}
         value.update({key: item for key, item in review.items() if key in REVIEW_FIELDS})
@@ -122,6 +125,22 @@ class Store:
                        (hazard_id, json.dumps(review, allow_nan=False)))
             updated = db.execute(self._hazard_query() + " WHERE h.id=?", (hazard_id,)).fetchone()
         return self._hazard_value(updated)
+
+    def weather_days(self, keys):
+        days = {}
+        if keys:
+            with self.connect() as db:
+                for key in set(keys):
+                    row = db.execute("SELECT hourly FROM weather_days WHERE location_day=?", (key,)).fetchone()
+                    if row:
+                        days[key] = json.loads(row[0])
+        return days
+
+    def save_weather_day(self, key, hourly):
+        with self.connect() as db:
+            db.execute("INSERT INTO weather_days(location_day,hourly) VALUES(?,?) "
+                       "ON CONFLICT(location_day) DO UPDATE SET hourly=excluded.hourly",
+                       (key, json.dumps(hourly, allow_nan=False)))
 
     def save_evidence(self, hazard_id, jpeg, metadata, max_frames=MAX_EVIDENCE_FRAMES):
         """Persist at most ten JPEG frames per hazard, including concurrent writers."""
